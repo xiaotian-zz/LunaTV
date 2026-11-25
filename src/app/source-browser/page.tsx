@@ -5,7 +5,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { ExternalLink, Layers, Server, Tv } from 'lucide-react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ClientCache } from '@/lib/client-cache';
 import type {
@@ -53,6 +53,58 @@ function saveSecondaryState(state: SecondaryState) {
     // ignore
   }
 }
+
+// 海报加载模式（借鉴 KVideo 的 MovieCard 三级回退实现）：
+// 先直连源站海报；失败后改走本站图片代理（绕过防盗链/混合内容）；再失败回落本地占位图
+type PosterStage = 'direct' | 'proxy' | 'placeholder';
+
+const SourcePoster = memo(function SourcePoster({
+  src,
+  alt,
+  eager = false,
+  className = '',
+}: {
+  src: string;
+  alt: string;
+  eager?: boolean;
+  className?: string;
+}) {
+  const hasExternalSrc = /^https?:\/\//i.test(src);
+  const [stage, setStage] = useState<PosterStage>(
+    src ? 'direct' : 'placeholder',
+  );
+
+  useEffect(() => {
+    setStage(src ? 'direct' : 'placeholder');
+  }, [src]);
+
+  const resolvedSrc =
+    stage === 'placeholder'
+      ? '/placeholder-cover.jpg'
+      : stage === 'proxy'
+        ? `/api/image-proxy?url=${encodeURIComponent(src)}`
+        : src;
+
+  return (
+    <img
+      key={stage}
+      src={resolvedSrc}
+      alt={alt}
+      className={className}
+      loading={eager ? 'eager' : 'lazy'}
+      decoding='async'
+      referrerPolicy='no-referrer'
+      onError={() => {
+        if (stage === 'direct') {
+          // 站内相对路径失败时直接进占位图，避免无意义的代理请求
+          setStage(hasExternalSrc ? 'proxy' : 'placeholder');
+        } else if (stage === 'proxy') {
+          setStage('placeholder');
+        }
+      }}
+    />
+  );
+});
 
 export default function SourceBrowserPage() {
   const router = useRouter();
@@ -833,9 +885,20 @@ export default function SourceBrowserPage() {
 
               <div>
                 {loadingItems ? (
-                  <div className='flex items-center gap-2 text-sm text-gray-500'>
-                    <div className='w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin'></div>
-                    加载内容...
+                  // 骨架屏（借鉴 KVideo 源浏览器的海报占位加载）
+                  <div className='grid gap-3 grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6'>
+                    {Array.from({ length: 12 }).map((_, index) => (
+                      <div
+                        key={index}
+                        className='rounded-xl overflow-hidden border-2 border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 animate-pulse'
+                      >
+                        <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700' />
+                        <div className='p-1.5 sm:p-3 space-y-2'>
+                          <div className='h-3 rounded bg-gray-200 dark:bg-gray-700' />
+                          <div className='h-3 w-2/3 rounded bg-gray-200 dark:bg-gray-700' />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 ) : itemsError ? (
                   <div className='flex items-center gap-2 px-4 py-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-sm text-red-600 dark:text-red-400'>
@@ -870,11 +933,11 @@ export default function SourceBrowserPage() {
 
                           <div className='aspect-[2/3] bg-linear-to-br from-gray-100 via-gray-50 to-gray-100 dark:from-gray-700 dark:via-gray-800 dark:to-gray-700 overflow-hidden relative'>
                             {item.poster ? (
-                              <img
+                              <SourcePoster
                                 src={item.poster}
                                 alt={item.title}
+                                eager={index < 6}
                                 className='w-full h-full object-cover group-hover:scale-110 transition-transform duration-500'
-                                loading='lazy'
                               />
                             ) : (
                               <div className='w-full h-full flex items-center justify-center text-gray-400 text-xs sm:text-sm'>
@@ -1108,9 +1171,10 @@ export default function SourceBrowserPage() {
                       <div className='md:sticky md:top-0'>
                         {previewItem?.poster ? (
                           <div className='relative rounded-xl md:rounded-2xl overflow-hidden shadow-lg md:shadow-2xl border border-gray-200 dark:border-gray-700 md:border-2 group max-w-[200px] mx-auto md:max-w-none'>
-                            <img
+                            <SourcePoster
                               src={previewItem.poster}
                               alt={previewItem.title}
+                              eager
                               className='w-full group-hover:scale-105 transition-transform duration-300'
                             />
                             <div className='absolute inset-0 bg-linear-to-t from-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity'></div>
