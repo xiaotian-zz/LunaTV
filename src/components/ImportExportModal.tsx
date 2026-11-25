@@ -22,7 +22,7 @@ interface ImportExportModalProps {
   onClose: () => void;
   onImport?: (
     file: File,
-    onProgress?: (current: number, total: number) => void
+    onProgress?: (current: number, total: number) => void,
   ) => Promise<ImportResult>;
   onExport?: (format?: 'array' | 'config') => void;
   result?: ImportResult;
@@ -32,6 +32,7 @@ interface ImportExportModalProps {
   configFormatExample?: string; // 配置文件格式示例
   arrayFilenameHint?: string; // 数组格式文件名提示
   configFilenameHint?: string; // 配置文件格式文件名提示
+  importTips?: string[]; // 导入说明，不传则使用默认文案
 }
 
 export default function ImportExportModal({
@@ -47,6 +48,7 @@ export default function ImportExportModal({
   configFormatExample = '{"key": {...}}',
   arrayFilenameHint = 'data_YYYYMMDD_HHMMSS.json',
   configFilenameHint = 'config_YYYYMMDD_HHMMSS.json',
+  importTips,
 }: ImportExportModalProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -113,10 +115,10 @@ export default function ImportExportModal({
             mode === 'import'
               ? 'bg-linear-to-r from-blue-600 to-cyan-600'
               : mode === 'export'
-              ? 'bg-linear-to-r from-green-600 to-emerald-600'
-              : result && result.failed > 0
-              ? 'bg-linear-to-r from-yellow-600 to-orange-600'
-              : 'bg-linear-to-r from-green-600 to-emerald-600'
+                ? 'bg-linear-to-r from-green-600 to-emerald-600'
+                : result && result.failed > 0
+                  ? 'bg-linear-to-r from-yellow-600 to-orange-600'
+                  : 'bg-linear-to-r from-green-600 to-emerald-600'
           }`}
         >
           <div className='flex items-center justify-between'>
@@ -133,8 +135,8 @@ export default function ImportExportModal({
                   {mode === 'import'
                     ? `导入${entityName}`
                     : mode === 'export'
-                    ? `导出${entityName}`
-                    : '导入结果'}
+                      ? `导出${entityName}`
+                      : '导入结果'}
                 </h2>
                 <p className='text-white/80 text-xs mt-0.5'>
                   {mode === 'import'
@@ -142,8 +144,8 @@ export default function ImportExportModal({
                       ? `正在导入 ${importProgress.current}/${importProgress.total}`
                       : '从 JSON 文件导入配置'
                     : mode === 'export'
-                    ? '导出为 JSON 文件'
-                    : '查看导入详情'}
+                      ? '导出为 JSON 文件'
+                      : '查看导入详情'}
                 </p>
               </div>
             </div>
@@ -247,10 +249,16 @@ export default function ImportExportModal({
                   📝 导入说明
                 </h4>
                 <ul className='text-xs text-blue-800 dark:text-blue-300 space-y-0.5'>
-                  <li>• 支持标准 JSON 格式的视频源配置文件</li>
-                  <li>• 重复的 key 将被跳过，不会覆盖现有配置</li>
-                  <li>• 导入完成后会显示详细的导入结果</li>
-                  <li>• 建议先导出备份，再进行导入操作</li>
+                  {(
+                    importTips ?? [
+                      '支持标准 JSON 格式的视频源配置文件',
+                      '重复的 key 将被跳过，不会覆盖现有配置',
+                      '导入完成后会显示详细的导入结果',
+                      '建议先导出备份，再进行导入操作',
+                    ]
+                  ).map((tip, index) => (
+                    <li key={index}>• {tip}</li>
+                  ))}
                 </ul>
               </div>
             </div>
@@ -283,7 +291,9 @@ export default function ImportExportModal({
                       name='exportFormat'
                       value='array'
                       checked={exportFormat === 'array'}
-                      onChange={(e) => setExportFormat(e.target.value as 'array' | 'config')}
+                      onChange={(e) =>
+                        setExportFormat(e.target.value as 'array' | 'config')
+                      }
                       className='mt-1 w-4 h-4 text-blue-600 focus:ring-blue-500'
                     />
                     <div className='flex-1'>
@@ -303,7 +313,9 @@ export default function ImportExportModal({
                       name='exportFormat'
                       value='config'
                       checked={exportFormat === 'config'}
-                      onChange={(e) => setExportFormat(e.target.value as 'array' | 'config')}
+                      onChange={(e) =>
+                        setExportFormat(e.target.value as 'array' | 'config')
+                      }
                       className='mt-1 w-4 h-4 text-blue-600 focus:ring-blue-500'
                     />
                     <div className='flex-1'>
@@ -311,7 +323,10 @@ export default function ImportExportModal({
                         配置文件格式
                       </div>
                       <div className='text-xs text-blue-700 dark:text-blue-300 mt-0.5'>
-                        {configFormatDescription}，结构：<code className='bg-blue-100 dark:bg-blue-900/40 px-1 py-0.5 rounded'>{configFormatExample}</code>
+                        {configFormatDescription}，结构：
+                        <code className='bg-blue-100 dark:bg-blue-900/40 px-1 py-0.5 rounded'>
+                          {configFormatExample}
+                        </code>
                       </div>
                     </div>
                   </label>
@@ -324,7 +339,12 @@ export default function ImportExportModal({
                 </h4>
                 <ul className='text-xs text-green-800 dark:text-green-300 space-y-0.5'>
                   <li>• {entityName}配置将导出为 JSON 格式</li>
-                  <li>• 文件名：{exportFormat === 'array' ? arrayFilenameHint : configFilenameHint}</li>
+                  <li>
+                    • 文件名：
+                    {exportFormat === 'array'
+                      ? arrayFilenameHint
+                      : configFilenameHint}
+                  </li>
                   <li>• 包含所有{entityName}的完整配置信息</li>
                   <li>• 可用于备份或迁移到其他设备</li>
                 </ul>
@@ -372,8 +392,8 @@ export default function ImportExportModal({
                         item.status === 'success'
                           ? 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800'
                           : item.status === 'skipped'
-                          ? 'bg-yellow-50 dark:bg-yellow-900/20 border-yellow-200 dark:border-yellow-800'
-                          : 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'
+                            ? 'bg-yellow-50 dark:bg-yellow-900/20 border-yellow-200 dark:border-yellow-800'
+                            : 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'
                       }`}
                     >
                       {item.status === 'success' ? (

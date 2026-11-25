@@ -4496,40 +4496,20 @@ const VideoSourceConfig = ({
       const timestamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
       if (exportFormat === 'array') {
-        // 数组格式：[{name, key, api, detail, disabled, is_adult, type, weight}]
+        // 数组格式：[{name, url}]，只导出名称和地址
         exportData = sourcesToExport.map((source) => ({
           name: source.name,
-          key: source.key,
-          api: source.api,
-          detail: source.detail || '',
-          disabled: source.disabled || false,
-          is_adult: source.is_adult || false,
-          type: source.type || 'vod',
-          weight: source.weight ?? 50,
+          url: source.api,
         }));
         filename = `video_sources_${timestamp}.json`;
       } else {
-        // 配置文件格式：{"api_site": {"key": {name, api, detail?, is_adult?, type?, weight?}}}
+        // 配置文件格式：{"api_site": {"key": {name, url}}}
         exportData = { api_site: {} };
         sourcesToExport.forEach((source) => {
-          const sourceData: any = {
+          exportData.api_site[source.key] = {
             name: source.name,
-            api: source.api,
+            url: source.api,
           };
-          // 只在有值时添加可选字段
-          if (source.detail) {
-            sourceData.detail = source.detail;
-          }
-          if (source.is_adult) {
-            sourceData.is_adult = source.is_adult;
-          }
-          if (source.type && source.type !== 'vod') {
-            sourceData.type = source.type;
-          }
-          if (source.weight !== undefined && source.weight !== 50) {
-            sourceData.weight = source.weight;
-          }
-          exportData.api_site[source.key] = sourceData;
         });
         filename = `config_${timestamp}.json`;
       }
@@ -4550,7 +4530,7 @@ const VideoSourceConfig = ({
       showAlert({
         type: 'success',
         title: '导出成功',
-        message: `已导出 ${sourcesToExport.length} 个视频源到 ${filename}（${exportFormat === 'array' ? '数组格式' : '配置文件格式'}）`,
+        message: `已导出 ${sourcesToExport.length} 个视频源到 ${filename}（只包含名称和地址）`,
         timer: 3000,
       });
 
@@ -4591,6 +4571,9 @@ const VideoSourceConfig = ({
       };
 
       const total = importData.length;
+      const usedKeys = new Set<string>();
+      const normalizeApiUrl = (url: string) =>
+        url.trim().replace(/\/+$/, '').toLowerCase();
 
       // 逐个导入
       for (let i = 0; i < importData.length; i++) {
@@ -4602,54 +4585,77 @@ const VideoSourceConfig = ({
         }
 
         try {
-          // 验证必要字段
-          if (!item.name || !item.key || !item.api) {
+          // 导入文件只需要 name 和 url，key 和源类型由系统自动生成
+          const name = typeof item?.name === 'string' ? item.name.trim() : '';
+          const api =
+            typeof item?.url === 'string'
+              ? item.url.trim()
+              : typeof item?.api === 'string'
+                ? item.api.trim()
+                : '';
+
+          if (!name || !api) {
             result.failed++;
             result.details.push({
-              name: item.name || '未知',
-              key: item.key || '未知',
+              name: name || '未知',
+              key: typeof item?.key === 'string' ? item.key : '未知',
               status: 'failed',
-              reason: '缺少必要字段（name、key 或 api）',
+              reason: '缺少必要字段（name 或 url）',
             });
             continue;
           }
 
-          // 检查是否已存在
-          const exists = sources.find((s) => s.key === item.key);
+          // 按地址去重
+          const normalizedApi = normalizeApiUrl(api);
+          const exists = sources.some(
+            (s) => normalizeApiUrl(s.api) === normalizedApi,
+          );
           if (exists) {
             result.skipped++;
             result.details.push({
-              name: item.name,
-              key: item.key,
+              name,
+              key: typeof item?.key === 'string' ? item.key : '自动生成',
               status: 'skipped',
-              reason: '该 key 已存在，跳过导入',
+              reason: '该地址已存在，跳过导入',
             });
             continue;
           }
+
+          // 自动生成唯一 key
+          let key =
+            typeof item?.key === 'string' && item.key.trim()
+              ? item.key.trim()
+              : generateKeyFromName(name) || 'SOURCE';
+          const baseKey = key;
+          let suffix = 2;
+          while (sources.some((s) => s.key === key) || usedKeys.has(key)) {
+            key = `${baseKey}${suffix++}`;
+          }
+          usedKeys.add(key);
 
           // 调用API导入
           await callSourceApi({
             action: 'add',
-            key: item.key,
-            name: item.name,
-            api: item.api,
-            detail: item.detail || '',
-            is_adult: item.is_adult || false,
-            type: item.type || 'vod',
-            weight: item.weight ?? 50,
+            key,
+            name,
+            api,
+            detail: typeof item?.detail === 'string' ? item.detail : '',
+            is_adult: Boolean(item?.is_adult),
+            type: item?.type === 'shortdrama' ? 'shortdrama' : 'vod',
+            weight: typeof item?.weight === 'number' ? item.weight : 50,
           });
 
           result.success++;
           result.details.push({
-            name: item.name,
-            key: item.key,
+            name,
+            key,
             status: 'success',
           });
         } catch (err) {
           result.failed++;
           result.details.push({
-            name: item.name,
-            key: item.key,
+            name: item?.name || '未知',
+            key: typeof item?.key === 'string' ? item.key : '未知',
             status: 'failed',
             reason: err instanceof Error ? err.message : '导入失败',
           });
@@ -5651,6 +5657,16 @@ const VideoSourceConfig = ({
         onImport={handleImportSources}
         onExport={handleExportSources}
         result={importExportModal.result}
+        entityName='视频源'
+        arrayFormatDescription='只包含名称和地址，适合备份和迁移'
+        configFormatDescription='配置文件格式，每个源只包含名称和地址'
+        configFormatExample='{"api_site":{"KEY":{"name":"...","url":"..."}}}'
+        importTips={[
+          '每项只需要 name 和 url 两个字段',
+          'key 和源类型会由系统自动生成',
+          '地址已存在的源会被跳过',
+          '导入完成后会显示详细的导入结果',
+        ]}
       />
     </div>
   );
