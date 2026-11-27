@@ -6242,16 +6242,166 @@ function PlayPageClient() {
           ],
         });
 
+        // 🎚️ 手机端进度条改为「拖动才生效」：点击不跳转，
+        // 按住左右拖动才改变进度（与 iPhone 原生播放器手感一致）。
+        // Artplayer 可能监听 pointerdown / touchstart / click 中任意一种，
+        // 因此在播放器根元素的捕获阶段统一拦截，确保先于其内部监听执行。
+        const applyNativeProgressDrag = () => {
+          if (typeof window === 'undefined') return;
+          const isTouchDevice =
+            (typeof navigator !== 'undefined' &&
+              navigator.maxTouchPoints > 0) ||
+            'ontouchstart' in window;
+          if (!isTouchDevice) return;
+          const art = artPlayerRef.current;
+          if (!art) return;
+          const progressEl =
+            (art.template.$progress as HTMLElement | undefined) ||
+            (art.template.$controls?.querySelector(
+              '.art-progress',
+            ) as HTMLElement | null) ||
+            (document.querySelector(
+              '.art-video-player .art-progress',
+            ) as HTMLElement | null);
+          const root =
+            (art.template.$player as HTMLElement | undefined) ||
+            (progressEl?.parentElement as HTMLElement | undefined);
+          if (!progressEl || !root) return;
+          if (root.dataset.nativeDragBound === '1') return;
+          root.dataset.nativeDragBound = '1';
+
+          let active = false;
+          let moved = false;
+          let startX = 0;
+          let startTime = 0;
+          let lastTouchAt = 0;
+          const isOnProgress = (target: EventTarget | null) =>
+            target instanceof Node && progressEl.contains(target);
+          // 鼠标输入不接管：桌面（含触屏电脑用鼠标）保持原有的点击跳转
+          const isMouseInput = (e: Event) => {
+            if (e.type === 'mousedown') return true;
+            return (e as PointerEvent).pointerType === 'mouse';
+          };
+          const getClientX = (e: Event): number => {
+            const pe = e as PointerEvent;
+            if (typeof pe.clientX === 'number') return pe.clientX;
+            const te = e as TouchEvent;
+            return (
+              te.touches?.[0]?.clientX ?? te.changedTouches?.[0]?.clientX ?? 0
+            );
+          };
+          // 相对拖动：以按下时的进度为基准，按手指水平位移量调节，
+          // 按下位置本身不参与定位，避免「一拖就跳到按下的位置」。
+          // 灵敏度 0.5：手指滑过整条进度条宽度只改变总时长的一半，
+          // 便于精确微调（数值越小拖动越慢）。
+          const DRAG_SENSITIVITY = 0.5;
+          const applyDrag = (clientX: number) => {
+            const rect = progressEl.getBoundingClientRect();
+            const duration = art.duration || 0;
+            if (!rect.width || duration <= 0) return;
+            const delta =
+              ((clientX - startX) / rect.width) * duration * DRAG_SENSITIVITY;
+            art.currentTime = Math.min(
+              duration,
+              Math.max(0, startTime + delta),
+            );
+          };
+          const onStart = (e: Event) => {
+            if (!isOnProgress(e.target)) return;
+            if (isMouseInput(e)) return;
+            lastTouchAt = Date.now();
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            active = true;
+            moved = false;
+            startX = getClientX(e);
+            startTime = art.currentTime || 0;
+          };
+          const onMove = (e: Event) => {
+            if (!active) return;
+            if (isMouseInput(e)) return;
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            const clientX = getClientX(e) || startX;
+            if (!moved) {
+              // 位移超过阈值才认定为拖动；单纯点按不跳转
+              if (Math.abs(clientX - startX) < 4) return;
+              moved = true;
+            }
+            applyDrag(clientX);
+          };
+          const onEnd = (e: Event) => {
+            if (!active) return;
+            if (isMouseInput(e)) return;
+            e.stopImmediatePropagation();
+            active = false;
+            moved = false;
+          };
+          // 点击兜底：只拦截触摸后合成的 click；鼠标点击放行以保持跳转
+          const onClick = (e: Event) => {
+            if (!isOnProgress(e.target)) return;
+            if (Date.now() - lastTouchAt > 700) return;
+            e.stopImmediatePropagation();
+            e.preventDefault();
+          };
+          const opts: AddEventListenerOptions = {
+            capture: true,
+            passive: false,
+          };
+          root.addEventListener('pointerdown', onStart, opts);
+          root.addEventListener('mousedown', onStart, opts);
+          root.addEventListener('touchstart', onStart, opts);
+          root.addEventListener('pointermove', onMove, opts);
+          root.addEventListener('touchmove', onMove, opts);
+          root.addEventListener('pointerup', onEnd, opts);
+          root.addEventListener('touchend', onEnd, opts);
+          root.addEventListener('pointercancel', onEnd, opts);
+          root.addEventListener('touchcancel', onEnd, opts);
+          root.addEventListener('click', onClick, opts);
+        };
+
         // 设置 Portal 容器为 ArtPlayer 的 $player 元素（全屏时只有该元素可见）
         setPortalContainer(artPlayerRef.current.template.$player);
 
         // customType 调用兜底（换集/换源共用，见 ensureHlsAttached 定义）
         ensureHlsAttached(videoUrl);
 
+        // 手机端进度条拖动（点击不跳转）
+        applyNativeProgressDrag();
+
+        // 🔇 iOS/Safari 为绕过自动播放限制会强制静音（video.muted = true），
+        // 而 muted 是元素属性，手机实体音量键只调整系统输出音量，无法解除它，
+        // 表现就是「有些源一开播就没声音且音量键无效」。
+        // 用户首次触碰播放器即解除静音（此时已有用户手势，系统允许出声）。
+        if ((isIOS || isSafari) && artPlayerRef.current.muted) {
+          const playerEl = artPlayerRef.current.template.$player;
+          const playerVideo = artPlayerRef.current.video;
+          let audioRestored = false;
+          const restoreAudioOnce = () => {
+            if (audioRestored) return;
+            audioRestored = true;
+            try {
+              playerVideo.muted = false;
+              if (!playerVideo.volume) {
+                playerVideo.volume = 0.7;
+              }
+            } catch {
+              /* 忽略 */
+            }
+            playerEl.removeEventListener('pointerdown', restoreAudioOnce, true);
+            playerEl.removeEventListener('touchstart', restoreAudioOnce, true);
+          };
+          playerEl.addEventListener('pointerdown', restoreAudioOnce, true);
+          playerEl.addEventListener('touchstart', restoreAudioOnce, true);
+        }
+
         // 监听播放器事件
         artPlayerRef.current.on('ready', async () => {
           setError(null);
           setPlayerReady(true); // 标记播放器已就绪，启用观影室同步
+
+          // ready 后控制栏重建，补挂手机端进度条拖动
+          applyNativeProgressDrag();
 
           // 使用ArtPlayer layers API添加分辨率徽章（带渐变和发光效果）
           const video = artPlayerRef.current.video as HTMLVideoElement;
