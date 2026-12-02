@@ -5135,13 +5135,16 @@ function PlayPageClient() {
           lang: 'zh-cn',
           hotkey: false,
           fastForward: true,
-          autoOrientation: true,
+          autoOrientation: false,
           lock: true,
           // AirPlay 仅在支持 WebKit API 的浏览器中启用
           // 主要是 Safari (桌面和移动端) 和 iOS 上的其他浏览器
           airplay: isIOS || isSafari,
           moreVideoAttr: {
             crossOrigin: 'anonymous',
+            // iOS 浏览器显式声明内联播放，避免播放时被系统播放器接管
+            playsinline: 'true',
+            'webkit-playsinline': 'true',
           },
           // HLS 支持配置
           customType: {
@@ -6242,6 +6245,92 @@ function PlayPageClient() {
           ],
         });
 
+        // 📱 iOS 浏览器（Safari / Chrome / Via 等）点全屏默认会调用系统原生播放器。
+        // 这里把全屏统一改为站内容器全屏：屏蔽 webkitEnterFullscreen，
+        // 并在捕获阶段接管 Artplayer 的全屏按钮点击。
+        const applyIOSInlineFullscreen = () => {
+          if (typeof window === 'undefined' || !isIOS13Global) return;
+          const art = artPlayerRef.current;
+          if (!art) return;
+          const video = art.video as
+            | (HTMLVideoElement & {
+                webkitEnterFullscreen?: () => void;
+                webkitExitFullscreen?: () => void;
+              })
+            | undefined;
+          if (!video) return;
+
+          // 1) 内联播放属性
+          video.setAttribute('playsinline', 'true');
+          video.setAttribute('webkit-playsinline', 'true');
+          video.setAttribute('x5-playsinline', 'true');
+          video.playsInline = true;
+
+          // 2) 系统原生全屏入口改为站内容器全屏
+          const videoAny = video as any;
+          if (!videoAny.__lunaNativeFullscreenBlocked) {
+            videoAny.__lunaNativeFullscreenBlocked = true;
+            try {
+              videoAny.webkitEnterFullscreen = () => {
+                try {
+                  art.fullscreenWeb = true;
+                } catch {
+                  /* 忽略 */
+                }
+              };
+              videoAny.webkitExitFullscreen = () => {
+                try {
+                  art.fullscreenWeb = false;
+                } catch {
+                  /* 忽略 */
+                }
+              };
+            } catch {
+              /* 只读环境忽略 */
+            }
+          }
+
+          // 3) Artplayer 的全屏按钮在捕获阶段接管，统一切换容器全屏
+          //    每次应用都替换旧处理器，避免组件重挂后旧闭包失效退回原生全屏
+          const doc = document as any;
+          if (typeof doc.__lunaIosFullscreenClickHandler === 'function') {
+            doc.removeEventListener(
+              'click',
+              doc.__lunaIosFullscreenClickHandler,
+              true,
+            );
+          }
+          doc.__lunaIosFullscreenClickHandler = (event: Event) => {
+            const target = event.target as HTMLElement | null;
+            if (!target || !target.closest('.art-control-fullscreen')) {
+              return;
+            }
+            const currentArt = artPlayerRef.current;
+            if (!currentArt) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            currentArt.fullscreenWeb = !currentArt.fullscreenWeb;
+          };
+          doc.addEventListener(
+            'click',
+            doc.__lunaIosFullscreenClickHandler,
+            true,
+          );
+
+          // 容器全屏状态同步给 fullscreen 事件，保证全屏按钮图标正确切换
+          const artAny = art as any;
+          if (!artAny.__lunaFullscreenSynced) {
+            artAny.__lunaFullscreenSynced = true;
+            art.on('fullscreenWeb', (state: boolean) => {
+              try {
+                art.emit('fullscreen', state);
+              } catch {
+                /* 忽略 */
+              }
+            });
+          }
+        };
+
         // 🎚️ 手机端进度条改为「拖动才生效」：点击不跳转，
         // 按住左右拖动才改变进度（与 iPhone 原生播放器手感一致）。
         // Artplayer 可能监听 pointerdown / touchstart / click 中任意一种，
@@ -6369,6 +6458,9 @@ function PlayPageClient() {
         // 手机端进度条拖动（点击不跳转）
         applyNativeProgressDrag();
 
+        // iOS 全屏统一走站内容器全屏
+        applyIOSInlineFullscreen();
+
         // 🔇 iOS/Safari 为绕过自动播放限制会强制静音（video.muted = true），
         // 而 muted 是元素属性，手机实体音量键只调整系统输出音量，无法解除它，
         // 表现就是「有些源一开播就没声音且音量键无效」。
@@ -6402,6 +6494,9 @@ function PlayPageClient() {
 
           // ready 后控制栏重建，补挂手机端进度条拖动
           applyNativeProgressDrag();
+
+          // ready 后补一次 iOS 站内全屏处理
+          applyIOSInlineFullscreen();
 
           // 使用ArtPlayer layers API添加分辨率徽章（带渐变和发光效果）
           const video = artPlayerRef.current.video as HTMLVideoElement;
