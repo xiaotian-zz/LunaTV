@@ -2711,6 +2711,7 @@ function PlayPageClient() {
         if (video) {
           video.pause();
           (video as any)._clearStallMonitor?.();
+          (video as any)._clearHlsRecovery?.();
           console.log('[Cleanup] 视频已暂停');
         }
 
@@ -5154,8 +5155,21 @@ function PlayPageClient() {
                 return;
               }
 
+              // 清理上一实例遗留的清单恢复定时器，避免旧 hls 被重新加载
+              (video as any)._clearHlsRecovery?.();
               if (video.hls) {
                 video.hls.destroy();
+              }
+              // 移除上一轮的位置记录监听，避免换集后重复注册
+              if ((video as any)._recordLastTime) {
+                video.removeEventListener(
+                  'timeupdate',
+                  (video as any)._recordLastTime,
+                );
+                video.removeEventListener(
+                  'seeked',
+                  (video as any)._recordLastTime,
+                );
               }
 
               // 新一轮初始化开始，清除上次失败标记（换集后允许重试）
@@ -5166,6 +5180,23 @@ function PlayPageClient() {
               (video as any)._firstPartyProxyFallbackDone = false;
               (video as any)._currentHlsUrl = url;
               (video as any)._consecutiveNetworkErrorCount = 0;
+
+              // 记录最近播放位置：清单 fatal 后 hls.js 可能已把 media 重置为
+              // 0，降级/自愈重载时若只读 currentTime 会从头播放。持续记录
+              // 最后有效位置，供 loadSourceKeepPosition 恢复。
+              (video as any)._lastKnownTime = 0;
+              // 换集/换源必须清空上一实例的待恢复位置，否则新集会被
+              // 恢复到旧集的时间点
+              (video as any)._pendingResumeTime = null;
+              const recordLastTime = () => {
+                const t = video.currentTime;
+                if (Number.isFinite(t) && t > 1) {
+                  (video as any)._lastKnownTime = t;
+                }
+              };
+              (video as any)._recordLastTime = recordLastTime;
+              video.addEventListener('timeupdate', recordLastTime);
+              video.addEventListener('seeked', recordLastTime);
 
               // 在函数内部重新检测iOS13+设备
               const localIsIOS13 = isIOS13;
@@ -5230,7 +5261,9 @@ function PlayPageClient() {
 
                   /* 网络加载优化 - 参考 defaultLoadPolicy */
                   maxLoadingDelay: isMobile ? 3 : 4,
-                  maxBufferHole: 0.1,
+                  // 移动端放宽空洞容忍：服务端去广告会删掉分片，时间线空洞
+                  // 超过 0.1s 时 gap-controller 不会跳过，表现为永久卡住
+                  maxBufferHole: isMobile ? 0.5 : 0.1,
 
                   /* Fragment管理 - 参考官方配置 */
                   liveDurationInfinity: false, // 避免无限缓冲 (官方默认false)
@@ -5271,6 +5304,43 @@ function PlayPageClient() {
                         maxNumRetry: isMobile ? 3 : 6,
                         retryDelayMs: 1000,
                         maxRetryDelayMs: isMobile ? 4000 : 8000,
+                      },
+                    },
+                  },
+
+                  /* 清单加载策略：hls.js 默认 TTFB 仅 8s，而本站 m3u8 代理
+                     内部还会对上游做一次重试（最坏约 16s）。不匹配会让
+                     偶发慢源在客户端先判超时 → manifestLoadError fatal
+                     → 黑屏。这里放宽到覆盖服务端重试窗口。 */
+                  manifestLoadPolicy: {
+                    default: {
+                      maxTimeToFirstByteMs: 20000,
+                      maxLoadTimeMs: 60000,
+                      timeoutRetry: {
+                        maxNumRetry: 2,
+                        retryDelayMs: 1000,
+                        maxRetryDelayMs: 4000,
+                      },
+                      errorRetry: {
+                        maxNumRetry: 2,
+                        retryDelayMs: 1000,
+                        maxRetryDelayMs: 4000,
+                      },
+                    },
+                  },
+                  playlistLoadPolicy: {
+                    default: {
+                      maxTimeToFirstByteMs: 20000,
+                      maxLoadTimeMs: 60000,
+                      timeoutRetry: {
+                        maxNumRetry: 2,
+                        retryDelayMs: 1000,
+                        maxRetryDelayMs: 4000,
+                      },
+                      errorRetry: {
+                        maxNumRetry: 3,
+                        retryDelayMs: 1000,
+                        maxRetryDelayMs: 8000,
                       },
                     },
                   },
@@ -5337,6 +5407,115 @@ function PlayPageClient() {
               }
 
               ensureVideoSource(video, url);
+
+              // ---------- 清单加载自愈 / 降级保留进度 ----------
+              // 线上现象：播放中清单请求偶发 500（服务端取配置抖动或上游
+              // 瞬时不可达），hls.js 判 fatal 后只会 startLoad，并不会重新
+              // 请求清单 → 永久黑屏，只能手动刷新。这里对清单类错误做
+              // 退避重载，并保证每次重载前记录播放位置。
+              const recoveryState = ((video as any)._hlsRecovery ||= {
+                timer: null as ReturnType<typeof setTimeout> | null,
+                attempts: 0,
+                total: 0,
+              });
+              const clearRecoveryTimer = () => {
+                if (recoveryState.timer) {
+                  clearTimeout(recoveryState.timer);
+                  recoveryState.timer = null;
+                }
+              };
+              (video as any)._clearHlsRecovery = clearRecoveryTimer;
+
+              const loadSourceKeepPosition = (nextUrl: string) => {
+                const seekTo = Math.max(
+                  video.currentTime || 0,
+                  (video as any)._lastKnownTime || 0,
+                );
+                // 记录待恢复位置：loadSource 会重建 MediaSource，仅设置
+                // config.startPosition 不会生效（hls.js 只在 media attach 时
+                // 读取它），必须在 MANIFEST_PARSED 后显式 startLoad/seek，
+                // 否则黑屏恢复后会从头播放。
+                (video as any)._pendingResumeTime = seekTo > 1 ? seekTo : null;
+                try {
+                  hls.loadSource(nextUrl);
+                } catch (err) {
+                  console.warn('重载清单失败:', err);
+                }
+              };
+
+              const scheduleManifestRecovery = (): boolean => {
+                if (recoveryState.timer) return true;
+                // 同一地址最多连续重试 3 次，全局最多 12 次，避免无限转圈
+                if (recoveryState.attempts >= 3 || recoveryState.total >= 12) {
+                  return false;
+                }
+                recoveryState.attempts += 1;
+                recoveryState.total += 1;
+                const delay = Math.min(800 * recoveryState.attempts, 3000);
+                console.warn(
+                  `清单加载失败，${delay}ms 后重载（当前地址第 ${recoveryState.attempts} 次）`,
+                );
+                recoveryState.timer = setTimeout(() => {
+                  recoveryState.timer = null;
+                  if ((video as any).hls !== hls) return;
+                  loadSourceKeepPosition((video as any)._currentHlsUrl || url);
+                }, delay);
+                return true;
+              };
+
+              hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                // 清单恢复成功，重置恢复计数
+                recoveryState.attempts = 0;
+                recoveryState.total = 0;
+
+                // 清单重载（降级/自愈）后恢复播放位置，避免黑屏恢复时从头播放。
+                // hls.js 的 config.startPosition 不会在 loadSource 后生效，
+                // 必须显式 startLoad(position) + 设置 video.currentTime。
+                const resumeTo = (video as any)._pendingResumeTime;
+                if (typeof resumeTo === 'number' && resumeTo > 1) {
+                  (video as any)._pendingResumeTime = null;
+                  const applyResumeSeek = () => {
+                    if ((video as any).hls !== hls) return;
+                    // 用户正在拖动时不要抢进度
+                    if (video.seeking) return;
+                    try {
+                      if (!Number.isFinite(video.duration)) return;
+                      if (
+                        resumeTo < video.duration &&
+                        Math.abs(video.currentTime - resumeTo) > 1
+                      ) {
+                        video.currentTime = resumeTo;
+                      }
+                    } catch {
+                      /* seek 失败时仍有 startLoad 兜底 */
+                    }
+                  };
+                  setTimeout(() => {
+                    if ((video as any).hls !== hls) return;
+                    try {
+                      hls.startLoad(resumeTo);
+                      console.log(
+                        '清单重载后恢复播放位置:',
+                        resumeTo.toFixed(1),
+                      );
+                    } catch (err) {
+                      console.warn('恢复播放位置失败:', err);
+                    }
+                    // duration 在 MANIFEST_PARSED 时可能尚未就绪
+                    applyResumeSeek();
+                    video.addEventListener('loadedmetadata', applyResumeSeek, {
+                      once: true,
+                    });
+                    setTimeout(applyResumeSeek, 1500);
+                  }, 0);
+                }
+              });
+
+              hls.on(Hls.Events.FRAG_LOADED, () => {
+                // 有分片真正下载成功，说明链路已恢复
+                (video as any)._consecutiveNetworkErrorCount = 0;
+                recoveryState.attempts = 0;
+              });
 
               // HLS音轨事件监听
               hls.on(
@@ -5419,17 +5598,18 @@ function PlayPageClient() {
               // 每一级只降级一次。返回 true 表示已发起下一级 loadSource，
               // 调用方不应再做其他恢复动作；返回 false 表示所有降级手段已用尽。
               const tryFallbackOrGiveUp = (
-                errorKind?: 'frag' | 'level' | 'other',
+                errorKind?: 'frag' | 'level' | 'manifest' | 'other',
               ): boolean => {
                 const activeUrl = (video as any)._currentHlsUrl || url;
 
                 // 🚀 分片直连失败降级：m3u8 清单能从本站代理拉到（服务端
                 // 广告过滤正常），但分片直连源站被 403/CORS 拦截/超时——
                 // 切到"分片全代理"模式重载（服务端按 proxySeg=1 把分片
-                // 包成本站 segment 代理）。清单级（level）错误说明是代理
-                // 或源站本身挂了，重载同代理无意义，直接跳过这级。
+                // 包成本站 segment 代理）。清单级 / manifest 级错误说明
+                // 代理或源站本身挂了，重载同代理无意义，直接跳过这级。
                 if (
                   errorKind !== 'level' &&
+                  errorKind !== 'manifest' &&
                   !(video as any)._segProxyFallbackDone &&
                   isFirstPartyM3u8Proxy(activeUrl) &&
                   !activeUrl.includes('proxySeg=1')
@@ -5455,7 +5635,7 @@ function PlayPageClient() {
                     );
                     (video as any)._currentHlsUrl = segProxiedUrl;
                     (video as any)._consecutiveNetworkErrorCount = 0;
-                    hls.loadSource(segProxiedUrl);
+                    loadSourceKeepPosition(segProxiedUrl);
                     return true;
                   }
                 }
@@ -5480,7 +5660,7 @@ function PlayPageClient() {
                     (video as any)._firstPartyProxyFallbackDone = true;
                     (video as any)._currentHlsUrl = directUrl;
                     (video as any)._consecutiveNetworkErrorCount = 0;
-                    hls.loadSource(directUrl);
+                    loadSourceKeepPosition(directUrl);
                     return true;
                   }
                 }
@@ -5495,7 +5675,7 @@ function PlayPageClient() {
                   (video as any)._proxyFallbackDone = true;
                   (video as any)._currentHlsUrl = rawUrl;
                   (video as any)._consecutiveNetworkErrorCount = 0;
-                  hls.loadSource(rawUrl);
+                  loadSourceKeepPosition(rawUrl);
                   return true;
                 }
                 // 🧭 直连失败时，最后尝试走本站第一方 m3u8 代理——常见于上游要求
@@ -5510,13 +5690,19 @@ function PlayPageClient() {
                   console.warn('直连错误，降级为第一方代理:', proxiedUrl);
                   (video as any)._currentHlsUrl = proxiedUrl;
                   (video as any)._consecutiveNetworkErrorCount = 0;
-                  hls.loadSource(proxiedUrl);
+                  loadSourceKeepPosition(proxiedUrl);
                   return true;
                 }
                 return false;
               };
 
               hls.on(Hls.Events.ERROR, function (event: any, data: any) {
+                // 拖动进度条 / 降级重载时 hls.js 会 abort 在途分片并抛
+                // FRAG_LOAD_ABORTED（details='aborted'），属于正常时序，
+                // 不是故障，避免刷屏误导排查
+                if (data?.details === Hls.ErrorDetails.INTERNAL_ABORTED) {
+                  return;
+                }
                 console.error('HLS Error:', event, data);
                 // 记录最近一次 hls 错误详情，供卡死自动上报快照引用
                 (video as any)._lastHlsErrorDetail = {
@@ -5590,11 +5776,17 @@ function PlayPageClient() {
                   // Worker 代理场景下源站常对 CF 出口 IP 做风控式拦截
                   // （能起播但分片间歇 403，表现为播放 1 秒后反复重连），
                   // 等满 8 次只会白白重连——降为 2 次立即回退直连；
-                  // 直连场景保持 8 次，避免误伤偶发网络抖动。
-                  const isWorkerProxied = !!stripVideoPlayProxy(
-                    (video as any)._currentHlsUrl || url,
-                  );
-                  const threshold = isWorkerProxied ? 2 : 8;
+                  // 第一方代理默认“清单走代理、分片直连源站”，浏览器直连
+                  // 被 CORS/防盗链拦截时等 8 次太久（seek 后长时间黑屏），
+                  // 缩短为 3 次立即切分片全代理；纯直连保持 8 次。
+                  const currentUrl = (video as any)._currentHlsUrl || url;
+                  const isWorkerProxied = !!stripVideoPlayProxy(currentUrl);
+                  const isFirstPartyProxied = isFirstPartyM3u8Proxy(currentUrl);
+                  const threshold = isWorkerProxied
+                    ? 2
+                    : isFirstPartyProxied
+                      ? 3
+                      : 8;
                   const count =
                     ((video as any)._consecutiveNetworkErrorCount || 0) + 1;
                   (video as any)._consecutiveNetworkErrorCount = count;
@@ -5616,6 +5808,29 @@ function PlayPageClient() {
                 if (data.fatal) {
                   switch (data.type) {
                     case Hls.ErrorTypes.NETWORK_ERROR: {
+                      // 清单类错误（含播出中刷新清单失败）：hls.js 的
+                      // startLoad 不会重新请求清单，必须 loadSource 才能
+                      // 恢复。先退避重载当前地址（服务端偶发 500 可自愈），
+                      // 重试用尽再走地址降级，降级后重新获得重试额度。
+                      const isManifestLevelError =
+                        data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+                        data.details ===
+                          Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+                        data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+                        data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT;
+                      if (isManifestLevelError) {
+                        if (scheduleManifestRecovery()) break;
+                        recoveryState.attempts = 0;
+                        if (tryFallbackOrGiveUp('manifest')) break;
+                        if (scheduleManifestRecovery()) break;
+                        console.error('清单加载彻底失败，停止恢复');
+                        if (artPlayerRef.current) {
+                          artPlayerRef.current.notice.show =
+                            '视频源加载失败，请切换线路或稍后重试';
+                        }
+                        hls.destroy();
+                        break;
+                      }
                       if (tryFallbackOrGiveUp('other')) {
                         break;
                       }
@@ -5645,7 +5860,12 @@ function PlayPageClient() {
               // 用于远程诊断 iOS 26 MMS 黑屏转圈类问题。每次加载最多报 2 次。
               const stallVideo = video as any;
               stallVideo._clearStallMonitor?.();
-              const stallState = { waitingSince: 0, lastTime: 0, reported: 0 };
+              const stallState = {
+                waitingSince: 0,
+                lastTime: 0,
+                reported: 0,
+                recovered: false,
+              };
               const onStallWaiting = () => {
                 if (!stallState.waitingSince) {
                   stallState.waitingSince = Date.now();
@@ -5654,11 +5874,12 @@ function PlayPageClient() {
               };
               const onStallPlaying = () => {
                 stallState.waitingSince = 0;
+                stallState.recovered = false;
               };
               video.addEventListener('waiting', onStallWaiting);
               video.addEventListener('playing', onStallPlaying);
               const stallTimer = setInterval(() => {
-                if (!stallState.waitingSince || stallState.reported >= 2) {
+                if (!stallState.waitingSince) {
                   return;
                 }
                 if (video.currentTime !== stallState.lastTime) {
@@ -5668,6 +5889,40 @@ function PlayPageClient() {
                 }
                 const stallMs = Date.now() - stallState.waitingSince;
                 if (stallMs < 6000) return;
+
+                // 兜底恢复：iOS MMS 快进到未缓冲位置后可能丢失
+                // startstreaming 事件，hls.js 不再取分片且永远 waiting。
+                // 卡死 6s 且播放头位置确实没有缓冲覆盖时主动重新调度。
+                if (!stallState.recovered) {
+                  stallState.recovered = true;
+                  try {
+                    const b = video.buffered;
+                    const t = video.currentTime;
+                    let covered = false;
+                    for (let i = 0; i < b.length; i += 1) {
+                      if (t >= b.start(i) - 0.2 && t <= b.end(i) + 0.2) {
+                        covered = true;
+                        break;
+                      }
+                    }
+                    if (hls) {
+                      if (hls.bufferingEnabled === false) {
+                        hls.resumeBuffering?.();
+                      }
+                      if (!covered && !video.paused) {
+                        hls.startLoad(t);
+                        console.warn(
+                          '卡死且目标位置无缓冲，主动恢复 HLS 加载:',
+                          t.toFixed(1),
+                        );
+                      }
+                    }
+                  } catch (err) {
+                    console.warn('卡死主动恢复失败:', err);
+                  }
+                }
+
+                if (stallState.reported >= 2) return;
                 stallState.reported += 1;
                 stallState.waitingSince = Date.now();
                 try {
@@ -7174,6 +7429,63 @@ function PlayPageClient() {
 
           artPlayerRef.current.on('video:seeked', () => {
             isDraggingProgressRef.current = false;
+
+            // iOS Safari/Chrome（ManagedMediaSource）大跨度快进到未缓冲位置后，
+            // WebKit 可能不再触发 startstreaming，hls.js 会停在 pauseBuffering
+            // 状态且不再取新分片，表现为画面黑屏、后续内容不加载。
+            // 这里主动恢复缓冲；若延迟检查仍未覆盖目标位置，再从新位置重新调度。
+            const seekVideo = artPlayerRef.current?.video as any;
+            const seekHls = seekVideo?.hls;
+            if (seekHls) {
+              const isCovered = (t: number) => {
+                try {
+                  const b = seekVideo.buffered;
+                  for (let i = 0; i < b.length; i += 1) {
+                    if (t >= b.start(i) - 0.2 && t <= b.end(i) + 0.2) {
+                      return true;
+                    }
+                  }
+                } catch {
+                  /* buffered 读取失败按未覆盖处理 */
+                }
+                return false;
+              };
+              try {
+                if (seekHls.bufferingEnabled === false) {
+                  seekHls.resumeBuffering?.();
+                  console.warn('seek 后恢复 HLS 缓冲（MMS 暂停态）');
+                }
+              } catch {
+                /* 忽略 */
+              }
+              const targetTime = seekVideo.currentTime || 0;
+              if (targetTime > 0 && !isCovered(targetTime)) {
+                setTimeout(() => {
+                  if ((artPlayerRef.current?.video as any)?.hls !== seekHls) {
+                    return;
+                  }
+                  if (seekVideo.paused || isCovered(seekVideo.currentTime)) {
+                    return;
+                  }
+                  // 已有在途分片说明 hls.js 正在加载，不打断正常调度
+                  const inFlight = seekHls.inFlightFragments;
+                  if (inFlight?.main || inFlight?.audio || inFlight?.subtitle) {
+                    return;
+                  }
+                  try {
+                    seekHls.resumeBuffering?.();
+                    seekHls.startLoad(seekVideo.currentTime);
+                    console.warn(
+                      'seek 后目标位置无缓冲，主动调度加载:',
+                      seekVideo.currentTime.toFixed(1),
+                    );
+                  } catch (err) {
+                    console.warn('seek 后主动加载失败:', err);
+                  }
+                }, 800);
+              }
+            }
+
             // v5.2.0优化: 拖拽结束后根据外部弹幕开关状态决定是否恢复弹幕显示
             if (artPlayerRef.current?.plugins?.artplayerPluginDanmuku) {
               // 只有在外部弹幕开启时才恢复显示

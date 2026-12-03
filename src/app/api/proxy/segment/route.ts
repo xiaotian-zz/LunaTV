@@ -51,11 +51,21 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Missing url' }, { status: 400 });
   }
 
-  const config = await getConfig();
+  // 配置读取失败不应阻断分片代理：数据库抖动时若直接 500，
+  // 分片全代理降级会整体失效（表现为黑屏）。降级为默认 UA 继续。
+  let config: Awaited<ReturnType<typeof getConfig>> | null = null;
+  try {
+    config = await getConfig();
+  } catch (err) {
+    console.warn(
+      '[proxy/segment] 读取配置失败，使用默认配置继续代理:',
+      err instanceof Error ? err.message : err,
+    );
+  }
   // 点播场景不携带 moontv-source（该参数只用于直播源的 UA 定制），此时使用默认浏览器 UA。
   let ua = DEFAULT_USER_AGENT;
   if (source) {
-    const liveSource = config.LiveConfig?.find((s: any) => s.key === source);
+    const liveSource = config?.LiveConfig?.find((s: any) => s.key === source);
     if (!liveSource) {
       segmentStats.errors++;
       segmentStats.activeStreams--;
@@ -66,6 +76,10 @@ export async function GET(request: Request) {
 
   let response: Response | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  // 客户端中断（seek/切集）后置位，阻止 pump 继续读写已取消的流。
+  // 注意：必须与 read 的 promise 链共享同一变量，否则 cancel 后
+  // controller.error 会在已关闭的流上抛错，变成 uncaughtException。
+  let streamCancelled = false;
   const upstreamController = new AbortController();
   const timeoutId = setTimeout(() => upstreamController.abort(), 15000); // 15秒超时（仅覆盖连接+首字节）
 
@@ -169,10 +183,9 @@ export async function GET(request: Request) {
           }
 
           reader = response?.body?.getReader();
-          const isCancelled = false;
 
           function pump(): void {
-            if (isCancelled || !reader) {
+            if (streamCancelled || !reader) {
               return;
             }
 
@@ -196,12 +209,16 @@ export async function GET(request: Request) {
                   stallTimer = null;
                 }
 
-                if (isCancelled) {
+                if (streamCancelled) {
                   return;
                 }
 
                 if (done) {
-                  controller.close();
+                  try {
+                    controller.close();
+                  } catch {
+                    /* 流可能已被客户端取消 */
+                  }
                   cleanup();
 
                   // 更新统计信息
@@ -234,11 +251,15 @@ export async function GET(request: Request) {
                 pump();
               })
               .catch((error) => {
-                if (!isCancelled) {
+                if (!streamCancelled) {
                   if (process.env.NODE_ENV === 'development') {
                     console.warn('Stream pump error:', error);
                   }
-                  controller.error(error);
+                  try {
+                    controller.error(error);
+                  } catch {
+                    /* 流已关闭/被取消，忽略 */
+                  }
                   cleanup();
                 }
               });
@@ -264,6 +285,7 @@ export async function GET(request: Request) {
         },
         cancel() {
           // 当流被取消时，确保释放所有资源
+          streamCancelled = true;
           if (stallTimer) {
             clearTimeout(stallTimer);
             stallTimer = null;
@@ -278,11 +300,11 @@ export async function GET(request: Request) {
           }
 
           if (response?.body) {
-            try {
-              response.body.cancel();
-            } catch {
-              // 忽略取消时的错误
-            }
+            // cancel() 返回 Promise，必须捕获 rejection；
+            // 否则客户端 seek 中断分段流时会变成 uncaughtException。
+            Promise.resolve()
+              .then(() => response?.body?.cancel())
+              .catch(() => {});
           }
 
           segmentStats.activeStreams--;

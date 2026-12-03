@@ -234,8 +234,22 @@ async function readBodyLimited(
       }
       chunks.push(value);
     }
+  } catch (err) {
+    // 客户端中断（seek 时 hls.js abort 清单请求）或超限时，
+    // 必须主动 cancel 上游 body，否则 undici 在请求结束后抛
+    // ECONNRESET，被 Next 记录为 uncaughtException。
+    try {
+      await reader.cancel(err);
+    } catch {
+      /* 上游已关闭时忽略 */
+    }
+    throw err;
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      /* 已取消/释放时忽略 */
+    }
   }
 
   const merged = new Uint8Array(total);

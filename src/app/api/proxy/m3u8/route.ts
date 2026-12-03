@@ -54,12 +54,24 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Missing url' }, { status: 400 });
   }
 
-  const config = await getConfig();
+  // ⚠️ 配置读取失败不能阻断清单代理：kvrocks/redis 抖动（线上曾出现
+  // getaddrinfo EAI_AGAIN）会让 getConfig 抛错，若直接 500，播放器在
+  // 播放中偶发的一次清单刷新失败就会进入 fatal 黑屏。这里降级为
+  // “无配置”继续代理（默认 UA、跳过管理端自定义过滤）。
+  let config: Awaited<ReturnType<typeof getConfig>> | null = null;
+  try {
+    config = await getConfig();
+  } catch (err) {
+    console.warn(
+      '[proxy/m3u8] 读取配置失败，使用默认配置继续代理:',
+      err instanceof Error ? err.message : err,
+    );
+  }
   // moontv-source 仅用于直播源的 UA 定制；点播场景（VOD 直连失败降级）不传该参数，
   // 此时使用浏览器 UA 默认值而非要求匹配 LiveConfig，否则会 404 拒绝点播流量。
   let ua = DEFAULT_USER_AGENT;
   if (source) {
-    const liveSource = config.LiveConfig?.find((s: any) => s.key === source);
+    const liveSource = config?.LiveConfig?.find((s: any) => s.key === source);
     if (!liveSource) {
       stats.errors++;
       return NextResponse.json({ error: 'Source not found' }, { status: 404 });
@@ -69,8 +81,6 @@ export async function GET(request: Request) {
 
   let response: Response | null = null;
   let responseUsed = false;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000); // 15秒超时
 
   try {
     const decodedUrl = decodeURIComponent(url);
@@ -112,23 +122,57 @@ export async function GET(request: Request) {
       }
     }
 
-    response = await fetch(decodedUrl, {
-      cache: 'no-cache',
-      redirect: 'follow',
-      credentials: 'same-origin',
-      signal: controller.signal,
-      headers: new Headers(headers),
+    // 上游清单请求：单次 8s 超时 + 瞬时网络故障重试一次。
+    // hls.js 默认清单策略 TTFB 仅 8s，服务端不能拖太久；两次尝试
+    // （换用源站 origin 作 Referer）可覆盖 DNS/连接抖动，又不会
+    // 让客户端先超时放弃。
+    const UPSTREAM_TIMEOUT_MS = 8000;
+    const fetchUpstream = async (reqHeaders: Record<string, string>) => {
+      const upstreamController = new AbortController();
+      const timer = setTimeout(
+        () => upstreamController.abort(),
+        UPSTREAM_TIMEOUT_MS,
+      );
+      try {
+        return await fetch(decodedUrl, {
+          cache: 'no-cache',
+          redirect: 'follow',
+          credentials: 'same-origin',
+          signal: upstreamController.signal,
+          headers: new Headers(reqHeaders),
 
-      // @ts-ignore - Node.js specific option
-      agent: typeof window === 'undefined' ? agent : undefined,
-    });
+          // @ts-ignore - Node.js specific option
+          agent: typeof window === 'undefined' ? agent : undefined,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
-    clearTimeout(timeoutId);
+    try {
+      response = await fetchUpstream(headers);
+    } catch (firstErr: any) {
+      // 站点 Referer 可能被源站/WAF 直接断连，换源站自身 origin 再试一次
+      const retryHeaders = { ...headers };
+      try {
+        const upstreamOrigin = new URL(decodedUrl).origin;
+        retryHeaders['Referer'] = upstreamOrigin + '/';
+        retryHeaders['Origin'] = upstreamOrigin;
+      } catch {
+        // ignore
+      }
+      console.warn(
+        '[proxy/m3u8] 上游请求失败，重试一次:',
+        firstErr?.name,
+        firstErr?.message,
+        firstErr?.cause?.code || firstErr?.code || '',
+      );
+      response = await fetchUpstream(retryHeaders);
+    }
 
     // 参考 hls.js fetch-loader 的错误处理逻辑
     if (!response.ok) {
       stats.errors++;
-      clearTimeout(timeoutId);
 
       // 直接返回原始的HTTP错误，让hls.js处理
       // 不返回JSON，因为hls.js期望的是M3U8内容或标准HTTP错误
@@ -169,7 +213,7 @@ export async function GET(request: Request) {
       // 客户端 hls.js loader 的过滤不会执行，必须在服务端过滤
       let m3u8Content = await readTextLimited(response, MAX_M3U8_BYTES);
       const adFilterEnabled =
-        config.SiteConfig?.CustomAdFilterEnabled !== false;
+        config?.SiteConfig?.CustomAdFilterEnabled !== false;
       if (adFilterEnabled) {
         m3u8Content = applyServerAdFilter(m3u8Content, source, config);
       }
@@ -270,34 +314,48 @@ export async function GET(request: Request) {
     });
   } catch (error: any) {
     stats.errors++;
-    clearTimeout(timeoutId);
 
     // 处理不同类型的错误
-    if (error.name === 'AbortError') {
-      return NextResponse.json({ error: 'Request timeout' }, { status: 408 });
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') {
+      return NextResponse.json({ error: 'Request timeout' }, { status: 504 });
     }
 
-    if (error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED') {
+    const errorCode = error?.cause?.code || error?.code;
+    if (
+      errorCode === 'ENOTFOUND' ||
+      errorCode === 'ECONNREFUSED' ||
+      errorCode === 'EAI_AGAIN' ||
+      errorCode === 'ECONNRESET' ||
+      errorCode === 'UND_ERR_CONNECT_TIMEOUT'
+    ) {
+      // 统一按网关错误返回：hls.js 会把 5xx 视为可重试的清单错误
       return NextResponse.json(
-        { error: 'Network connection failed' },
-        { status: 503 },
+        { error: 'Network connection failed', code: errorCode },
+        { status: 502 },
       );
     }
 
-    if (process.env.NODE_ENV === 'development') {
-      console.error('M3U8 proxy error:', error);
-    }
+    // 生产环境也记录：清单代理失败会直接导致播放中断，必须能在
+    // 容器日志里看到原因（历史问题：生产静默，线上 500 无从定位）
+    console.error(
+      '[proxy/m3u8] 清单代理失败:',
+      error?.name,
+      error?.message,
+      errorCode || '',
+      'url=',
+      String(url).slice(0, 200),
+    );
     return NextResponse.json(
       {
         error: 'Failed to fetch m3u8',
         details:
-          process.env.NODE_ENV === 'development' ? error.message : undefined,
+          process.env.NODE_ENV === 'development'
+            ? `${error?.message || error}${errorCode ? ` (${errorCode})` : ''}`
+            : errorCode || undefined,
       },
-      { status: 500 },
+      { status: 502 },
     );
   } finally {
-    clearTimeout(timeoutId);
-
     // 确保 response 被正确关闭以释放资源
     if (response && !responseUsed) {
       try {
@@ -327,12 +385,12 @@ export async function GET(request: Request) {
 function applyServerAdFilter(
   m3u8Content: string,
   source: string | null,
-  config: Awaited<ReturnType<typeof getConfig>>,
+  config: Awaited<ReturnType<typeof getConfig>> | null,
 ): string {
   if (!m3u8Content) return m3u8Content;
 
   // 管理端自定义去广告代码优先
-  const customCode = config.SiteConfig?.CustomAdFilterCode;
+  const customCode = config?.SiteConfig?.CustomAdFilterCode;
   if (customCode && customCode.trim()) {
     try {
       // 与客户端一致：移除 TypeScript 类型注解后执行
